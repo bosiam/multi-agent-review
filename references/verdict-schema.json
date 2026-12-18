@@ -1,0 +1,90 @@
+{
+  "type": "object",
+  "required": [
+    "verdict",
+    "summary",
+    "blocking_issues",
+    "non_blocking_suggestions"
+  ],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "APPROVE",
+        "CHANGES_REQUESTED",
+        "NEEDS_HUMAN_CLARIFICATION"
+      ]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "blocking_issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "section",
+          "severity",
+          "issue",
+          "suggested_fix"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "section": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "critical",
+              "major"
+            ]
+          },
+          "issue": {
+            "type": "string"
+          },
+          "suggested_fix": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "non_blocking_suggestions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "primary_findings_audit": {
+      "type": "array",
+      "description": "Required for Secondary cross-review: audit each Primary blocking issue.",
+      "items": {
+        "type": "object",
+        "required": [
+          "primary_issue_id",
+          "stance",
+          "rationale"
+        ],
+        "properties": {
+          "primary_issue_id": {
+            "type": "string"
+          },
+          "stance": {
+            "type": "string",
+            "enum": [
+              "AGREE",
+              "DISAGREE",
+              "PARTIAL"
+            ]
+          },
+          "rationale": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}
