@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import platform
 import re
 import shlex
@@ -14,6 +15,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_ROOT = SCRIPT_DIR.parent
@@ -46,6 +48,12 @@ from state import (
 
 TEMPLATE_SPLIT_RE = re.compile(r"<!--\s*TEMPLATE:\s*([a-zA-Z0-9_]+)\s*-->")
 DIFF_HEADER_RE = re.compile(r"^diff --git a/(.+?) b/(.+)$", re.MULTILINE)
+HTTP_SESSION_ID_RE = re.compile(r"^http-[0-9a-f]{12}$")
+SECRET_CMD_RE = re.compile(
+    r"(?:sk-[A-Za-z0-9_-]{8,}|Bearer\s+\S+|(?:--?)?(?:api[_-]?key|token|secret)(?:\s*[=:]\s*|\s+)\S+)",
+    re.IGNORECASE,
+)
+DEFAULT_OPENAI_BASE_URL = "http://127.0.0.1:4317/v1"
 DANGEROUS_GIT_EXACT = frozenset({"--output", "--ext-diff", "--textconv", "--no-index", "-c", "--config-env"})
 DANGEROUS_GIT_PREFIXES = ("--output=", "--config-env=")
 DEFAULT_DIFF_EXCLUDES = (
@@ -275,10 +283,99 @@ def _build_workspace_diff_overview(
     ])
 
 
+def normalize_openai_base_url(raw_url: str) -> str:
+    url = raw_url.strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Invalid base_url {raw_url!r}: only http:// and https:// URLs are allowed.")
+    if parsed.username or parsed.password:
+        raise ValueError("base_url must not contain embedded userinfo credentials.")
+    cleaned = url.rstrip("/")
+    if cleaned.endswith("/chat/completions"):
+        cleaned = cleaned[: -len("/chat/completions")].rstrip("/")
+    return cleaned
+
+
+def validate_acp_cmd(raw_cmd: str) -> str:
+    cmd = raw_cmd.strip()
+    if not cmd:
+        raise ValueError("acp adapter requires a non-empty acp_cmd.")
+    tokens = shlex.split(cmd)
+    if not tokens:
+        raise ValueError("acp_cmd must contain at least one executable token.")
+    if SECRET_CMD_RE.search(cmd):
+        raise ValueError("acp_cmd appears to contain an inline secret/token; pass credentials via environment variables.")
+    return cmd
+
+
+def validate_preset_session_id(agent_name: str, session_id: str | None) -> str | None:
+    if session_id is None:
+        return None
+    if agent_name == "openai-compat":
+        if not HTTP_SESSION_ID_RE.match(session_id):
+            raise ValueError(
+                f"Invalid openai-compat session_id {session_id!r}: must match ^http-[0-9a-f]{{12}}$."
+            )
+    elif agent_name == "acp":
+        if "/" in session_id or "\\" in session_id or ".." in session_id or not session_id.strip():
+            raise ValueError(f"Invalid acp session_id {session_id!r}.")
+    return session_id
+
+
+def _build_role_agent_config(
+    role: str,
+    agent_name: str,
+    *,
+    base_url: str | None,
+    model: str | None,
+    api_key_env: str | None,
+    acp_cmd: str | None,
+    workspace_review: bool,
+) -> dict[str, Any]:
+    cfg: dict[str, Any] = {"base_url": None, "model": None, "api_key_env": None, "acp_cmd": None}
+    if agent_name == "openai-compat":
+        if workspace_review:
+            raise ValueError(
+                f"{role} agent 'openai-compat' has no local filesystem access and cannot be used with --workspace-review."
+            )
+        if not model or not model.strip():
+            raise ValueError(f"{role} agent 'openai-compat' requires --{role}-model.")
+        cfg["base_url"] = normalize_openai_base_url(base_url or DEFAULT_OPENAI_BASE_URL)
+        cfg["model"] = model.strip()
+        if api_key_env:
+            cfg["api_key_env"] = api_key_env.strip()
+            if not os.environ.get(cfg["api_key_env"]):
+                print(
+                    f"[warning] Environment variable '{cfg['api_key_env']}' is not currently set.",
+                    file=sys.stderr,
+                )
+    elif agent_name == "acp":
+        if not acp_cmd or not acp_cmd.strip():
+            raise ValueError(f"{role} agent 'acp' requires --{role}-acp-cmd.")
+        cfg["acp_cmd"] = validate_acp_cmd(acp_cmd)
+    return cfg
+
+
+def _session_inherit_key(agent_name: str, cfg: dict[str, Any] | None) -> tuple[str, ...]:
+    c = cfg or {}
+    if agent_name == "openai-compat":
+        raw_url = c.get("base_url") or DEFAULT_OPENAI_BASE_URL
+        try:
+            norm_url = normalize_openai_base_url(str(raw_url))
+        except ValueError:
+            norm_url = str(raw_url).rstrip("/")
+        return ("openai-compat", norm_url, str(c.get("model") or ""))
+    if agent_name == "acp":
+        return ("acp", str(c.get("acp_cmd") or ""))
+    return (agent_name,)
+
+
 def _inherit_sessions_by_agent(
     state_path: Path,
     primary_agent: str,
     secondary_agent: str,
+    primary_cfg: dict[str, Any],
+    secondary_cfg: dict[str, Any],
     primary_session_id: str | None,
     secondary_session_id: str | None,
 ) -> tuple[str | None, str | None]:
@@ -290,14 +387,17 @@ def _inherit_sessions_by_agent(
         return primary_session_id, secondary_session_id
     old_agents = old.get("agents") or {}
     old_sessions = old.get("sessions") or {}
-    agent_sid_map: dict[str, str] = {}
+    old_cfgs = old.get("agent_configs") or {}
+    key_sid_map: dict[tuple[str, ...], str] = {}
     if old_agents.get("primary") and old_sessions.get("primary_session_id"):
-        agent_sid_map[str(old_agents["primary"])] = str(old_sessions["primary_session_id"])
+        k = _session_inherit_key(str(old_agents["primary"]), old_cfgs.get("primary"))
+        key_sid_map[k] = str(old_sessions["primary_session_id"])
     if old_agents.get("secondary") and old_sessions.get("secondary_session_id"):
-        agent_sid_map[str(old_agents["secondary"])] = str(old_sessions["secondary_session_id"])
+        k = _session_inherit_key(str(old_agents["secondary"]), old_cfgs.get("secondary"))
+        key_sid_map[k] = str(old_sessions["secondary_session_id"])
     return (
-        primary_session_id or agent_sid_map.get(primary_agent),
-        secondary_session_id or agent_sid_map.get(secondary_agent),
+        primary_session_id or key_sid_map.get(_session_inherit_key(primary_agent, primary_cfg)),
+        secondary_session_id or key_sid_map.get(_session_inherit_key(secondary_agent, secondary_cfg)),
     )
 
 
@@ -313,6 +413,14 @@ def cmd_init(
     rubric_path: Path | None = None,
     primary_agent: str = "doubao",
     secondary_agent: str = "codebuddy",
+    primary_base_url: str | None = None,
+    secondary_base_url: str | None = None,
+    primary_model: str | None = None,
+    secondary_model: str | None = None,
+    primary_api_key_env: str | None = None,
+    secondary_api_key_env: str | None = None,
+    primary_acp_cmd: str | None = None,
+    secondary_acp_cmd: str | None = None,
     primary_session_id: str | None = None,
     secondary_session_id: str | None = None,
     max_rounds: int = MAX_ROUNDS,
@@ -333,6 +441,28 @@ def cmd_init(
     p_adapter = get_adapter(primary_agent)
     s_adapter = get_adapter(secondary_agent)
 
+    # Validate role-specific agent configs & preset session IDs before touching disk
+    p_cfg = _build_role_agent_config(
+        "primary",
+        primary_agent,
+        base_url=primary_base_url,
+        model=primary_model,
+        api_key_env=primary_api_key_env,
+        acp_cmd=primary_acp_cmd,
+        workspace_review=workspace_review,
+    )
+    s_cfg = _build_role_agent_config(
+        "secondary",
+        secondary_agent,
+        base_url=secondary_base_url,
+        model=secondary_model,
+        api_key_env=secondary_api_key_env,
+        acp_cmd=secondary_acp_cmd,
+        workspace_review=workspace_review,
+    )
+    primary_session_id = validate_preset_session_id(primary_agent, primary_session_id)
+    secondary_session_id = validate_preset_session_id(secondary_agent, secondary_session_id)
+
     resolved_repo: Path | None = repo_dir.resolve() if repo_dir else None
     if git_diff_args is not None:
         resolved_repo = (repo_dir or Path.cwd()).resolve()
@@ -345,7 +475,7 @@ def cmd_init(
             )
         if state_path.exists() and force and not fresh_sessions:
             primary_session_id, secondary_session_id = _inherit_sessions_by_agent(
-                state_path, primary_agent, secondary_agent, primary_session_id, secondary_session_id
+                state_path, primary_agent, secondary_agent, p_cfg, s_cfg, primary_session_id, secondary_session_id
             )
         diff_content = capture_git_diff(resolved_repo, git_diff_args, git_runner=git_runner)
         if not workspace_review:
@@ -367,7 +497,7 @@ def cmd_init(
             )
         if state_path.exists() and force and not fresh_sessions:
             primary_session_id, secondary_session_id = _inherit_sessions_by_agent(
-                state_path, primary_agent, secondary_agent, primary_session_id, secondary_session_id
+                state_path, primary_agent, secondary_agent, p_cfg, s_cfg, primary_session_id, secondary_session_id
             )
         if not workspace_review:
             enforce_target_size_budget(
@@ -402,6 +532,10 @@ def cmd_init(
         secondary_agent=secondary_agent,
         primary_readonly_enforced=p_adapter.supports_readonly_tools,
         secondary_readonly_enforced=s_adapter.supports_readonly_tools,
+        primary_supports_local_fs=p_adapter.supports_local_fs,
+        secondary_supports_local_fs=s_adapter.supports_local_fs,
+        primary_agent_config=p_cfg,
+        secondary_agent_config=s_cfg,
         primary_session_id=primary_session_id,
         secondary_session_id=secondary_session_id,
         max_rounds=max_rounds,
@@ -511,19 +645,14 @@ def run_round(
             raise
 
     if st.get("workspace_review") and repo_dir is not None and st.get("git_diff_args"):
-        target_content = _build_workspace_diff_overview(
+        base_target_content = _build_workspace_diff_overview(
             repo_dir, target_path, reviews_dir, git_runner=git_runner
         )
     else:
-        target_content = target_path.read_text(encoding="utf-8")
+        base_target_content = target_path.read_text(encoding="utf-8")
         if not st.get("workspace_review"):
             max_chars = int(effective_options.get("max_target_chars", DEFAULT_MAX_TARGET_CHARS))
-            enforce_target_size_budget(target_content, max_chars, is_diff=(st["profile"] == "diff"))
-        if repo_dir is not None:
-            target_content = (
-                f"> 关联代码仓库根目录：`{repo_dir}`（请使用只读工具核对真实代码契约、调用方与测试）\n\n"
-                + target_content
-            )
+            enforce_target_size_budget(base_target_content, max_chars, is_diff=(st["profile"] == "diff"))
     schema_json = json.dumps(json.loads(SCHEMA_PATH.read_text(encoding="utf-8")), ensure_ascii=False)
     templates = load_templates()
     rubric_content = _load_rubric(st["profile"], st.get("rubric_path"))
@@ -532,6 +661,25 @@ def run_round(
 
     p_agent = st["agents"]["primary"]
     s_agent = st["agents"]["secondary"]
+    p_adapter = get_adapter(p_agent)
+    s_adapter = get_adapter(s_agent)
+    agent_cfgs = st.get("agent_configs") or {}
+
+    def _target_for_role(adapter_obj: Any) -> str:
+        if st.get("workspace_review") and repo_dir is not None and st.get("git_diff_args"):
+            return base_target_content
+        if repo_dir is not None:
+            if not getattr(adapter_obj, "supports_local_fs", True):
+                return (
+                    "> 注意：当前审稿模型无本地文件系统访问权限，请仅基于下方提供的全文内容评审，严禁编造未展示的文件内容。\n\n"
+                    + base_target_content
+                )
+            if effective_options.get("readonly_tools"):
+                return (
+                    f"> 关联代码仓库根目录：`{repo_dir}`（请使用只读工具核对真实代码契约、调用方与测试）\n\n"
+                    + base_target_content
+                )
+        return base_target_content
 
     common_vars = {
         "ROUND": str(current_round),
@@ -540,7 +688,6 @@ def run_round(
         "RUBRIC_CONTENT": rubric_content,
         "CONTEXT_SECTION": context_section,
         "TARGET_LABEL": target_path.name,
-        "TARGET_CONTENT": target_content,
         "SCHEMA_JSON": schema_json,
         "CHANGELOG_CONTENT": changelog_text.strip() or "(未提供修订说明)",
     }
@@ -574,10 +721,18 @@ def run_round(
         p_md = p_md_path.read_text(encoding="utf-8")
         p_verdict = st.get("current_round_primary_verdict")
     else:
-        p_sid_existing = st["sessions"].get("primary_session_id")
+        p_sid_existing = validate_preset_session_id(p_agent, st["sessions"].get("primary_session_id"))
         p_is_resume = current_round > 1 or bool(p_sid_existing)
         p_tpl_key = "primary_resume" if current_round > 1 else "primary_round_1"
-        p_prompt = render_template(templates[p_tpl_key], {**common_vars, "AGENT_NAME": p_agent})
+        p_prompt = render_template(
+            templates[p_tpl_key],
+            {**common_vars, "AGENT_NAME": p_agent, "TARGET_CONTENT": _target_for_role(p_adapter)},
+        )
+        p_options = {
+            **effective_options,
+            "reviews_dir": str(reviews_dir),
+            "agent_config": dict(agent_cfgs.get("primary") or {}),
+        }
 
         before_snap = _snapshot_integrity(target_path, repo_dir, reviews_dir, git_runner=git_runner)
         try:
@@ -589,7 +744,7 @@ def run_round(
                 is_resume=p_is_resume,
                 schema_json=schema_json,
                 require_audit=False,
-                options=effective_options,
+                options=p_options,
                 use_wsl=effective_wsl,
                 runner=runner,
             )
@@ -610,7 +765,7 @@ def run_round(
         save_state(st_path, st)
 
     # Step 4: Secondary stage
-    s_sid_existing = st["sessions"].get("secondary_session_id")
+    s_sid_existing = validate_preset_session_id(s_agent, st["sessions"].get("secondary_session_id"))
     s_is_resume = current_round > 1 or bool(s_sid_existing)
     s_tpl_key = "secondary_resume" if current_round > 1 else "secondary_round_1"
     s_prompt = render_template(
@@ -620,8 +775,14 @@ def run_round(
             "AGENT_NAME": s_agent,
             "PRIMARY_AGENT": p_agent,
             "PRIMARY_REVIEW_MD": p_md,
+            "TARGET_CONTENT": _target_for_role(s_adapter),
         },
     )
+    s_options = {
+        **effective_options,
+        "reviews_dir": str(reviews_dir),
+        "agent_config": dict(agent_cfgs.get("secondary") or {}),
+    }
 
     before_snap_s = _snapshot_integrity(target_path, repo_dir, reviews_dir, git_runner=git_runner)
     try:
@@ -633,7 +794,7 @@ def run_round(
             is_resume=s_is_resume,
             schema_json=schema_json,
             require_audit=True,
-            options=effective_options,
+            options=s_options,
             use_wsl=effective_wsl,
             runner=runner,
         )
@@ -717,6 +878,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--rubric", default=None, help="Custom rubric file overriding built-in profile rubric")
     p_init.add_argument("--primary", choices=adapters, default="doubao", help="Primary reviewer adapter")
     p_init.add_argument("--secondary", choices=adapters, default="codebuddy", help="Secondary cross-reviewer adapter")
+    p_init.add_argument("--primary-base-url", default=None, help="OpenAI-compatible base URL for primary")
+    p_init.add_argument("--secondary-base-url", default=None, help="OpenAI-compatible base URL for secondary")
+    p_init.add_argument("--primary-model", default=None, help="Model name for primary openai-compat adapter")
+    p_init.add_argument("--secondary-model", default=None, help="Model name for secondary openai-compat adapter")
+    p_init.add_argument("--primary-api-key-env", default=None, help="Env var name holding API key for primary")
+    p_init.add_argument("--secondary-api-key-env", default=None, help="Env var name holding API key for secondary")
+    p_init.add_argument("--primary-acp-cmd", default=None, help="ACP server command for primary acp adapter")
+    p_init.add_argument("--secondary-acp-cmd", default=None, help="ACP server command for secondary acp adapter")
     p_init.add_argument("--max-rounds", type=int, default=MAX_ROUNDS, help="Max rounds for iterative mode (default: 3)")
     p_init.add_argument("--max-target-chars", type=int, default=DEFAULT_MAX_TARGET_CHARS, help="Fail-fast target char budget (default: 60000; 0 disables)")
     p_init.add_argument("--workspace-review", action="store_true", help="Pass repo directory + compact diff overview for agent-driven exploration of large refactors")
@@ -760,6 +929,14 @@ def main(argv: list[str] | None = None) -> int:
                 rubric_path=Path(args.rubric) if args.rubric else None,
                 primary_agent=args.primary,
                 secondary_agent=args.secondary,
+                primary_base_url=args.primary_base_url,
+                secondary_base_url=args.secondary_base_url,
+                primary_model=args.primary_model,
+                secondary_model=args.secondary_model,
+                primary_api_key_env=args.primary_api_key_env,
+                secondary_api_key_env=args.secondary_api_key_env,
+                primary_acp_cmd=args.primary_acp_cmd,
+                secondary_acp_cmd=args.secondary_acp_cmd,
                 primary_session_id=args.primary_session_id,
                 secondary_session_id=args.secondary_session_id,
                 max_rounds=args.max_rounds,

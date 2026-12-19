@@ -7,7 +7,7 @@
 单模型自写自审容易出现视角盲区与幻觉放大；而单纯靠 Prompt 驱动多轮审稿，又容易出现无限循环、跨轮丢失上下文、重复开会话或误改目标文件的问题。
 
 `multi-agent-review` 将易错的流程控制下沉为纯 Python 标准库状态机：
-- **正交抽象（`Profile × Mode × Agents`）**：内核与具体审稿对象、具体 CLI 实现解耦，通过 `ADAPTER_REGISTRY` 可插拔扩展新 Agent（内置 `doubao`、`codebuddy`）。
+- **正交抽象（`Profile × Mode × Agents`）**：内核与具体审稿对象、具体 CLI 实现解耦，通过 `ADAPTER_REGISTRY` 可插拔扩展新 Agent（内置 `doubao`、`codebuddy`、`openai-compat`、`acp` 四个零依赖适配器）。
 - **交叉复核防盲从**：Secondary 同时审阅目标内容与 Primary 审稿报告，逐条给出 `AGREE` / `DISAGREE` / `PARTIAL` 复核结论（`primary_findings_audit`）并排查盲区。
 - **跨轮会话连续性**：通过 `review-state.json` 持久化显式 `session_id`（`--resume` / `-r`），禁止 `-c/--continue` 猜会话；续接失败严禁静默新开会话；Doubao 首轮新建会话超时禁重试，防止远端双会话。
 - **只读与完整性护栏**：`--readonly-tools` 仅允许 `Read,Grep,Glob` 白名单；每轮调用前后对目标文件与 Git 工作区做完整性快照比对，一旦发现未授权修改立即锁定终态 `ESCALATED_TO_HUMAN`。
@@ -95,6 +95,22 @@ python3 scripts/review_runner.py init --target docs/spec.md --force
 python3 scripts/review_runner.py init --target docs/spec.md --primary codebuddy --secondary doubao
 ```
 
+### 5. 接入本地浏览器桥（`openai-compat`）与标准 ACP Agent（`acp`）
+```bash
+# Primary 通过本地浏览器桥（如 AI-Bridge）调用已登录的 ChatGPT 网页版，Secondary 通过标准 ACP 调用 CodeBuddy
+python3 scripts/review_runner.py init \
+  --target docs/spec.md \
+  --primary openai-compat \
+  --primary-base-url http://127.0.0.1:4317/v1 \
+  --primary-model chatgpt \
+  --secondary acp \
+  --secondary-acp-cmd "codebuddy --acp"
+
+python3 scripts/review_runner.py run-round --state docs/reviews/review-state.json
+```
+> - `openai-compat` 通过本地 `reviews/sessions/<sid>.json` 自动维护多轮历史；如需 API Key，请传 `--primary-api-key-env <ENV_NAME>`（严禁明文密钥入盘）。
+> - `acp` 通过标准 JSON-RPC 2.0 over stdio 对接任意 ACP v1 代理（如 `doubao acp serve`、`codebuddy --acp`、`codex-acp`、`claude-agent-acp`），并在 `session/request_permission` 中按 `readonly_tools` 动态放行/拒绝工具请求（前提：目标 ACP Agent 未开启 auto-approve）。
+
 ## 作为 Agent Skill 安装
 
 本仓库根目录即遵循标准 Agent Skills 目录布局（`SKILL.md` + `scripts/` + `profiles/` + `references/`），且限定为**仅显式触发**。直接克隆至对应宿主的 skills 目录即可（无需复制多份文件）：
@@ -129,8 +145,8 @@ python3 -m unittest discover -s tests -v
 
 ## Roadmap
 
-- 接入 ACP（Agent Client Protocol, JSON-RPC over stdio）通用适配器，统一支持更多 Coding Agent 并实现细粒度动态权限拦截。
 - 支持多源外部意见（如网页问答）的标准化导入与跨源溯源汇总。
+- 面向独立浏览器桥接场景的原生 `web-acp-bridge` 探索。
 
 ## License
 

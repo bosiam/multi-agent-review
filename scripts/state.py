@@ -76,6 +76,10 @@ def init_state(
     secondary_agent: str = "codebuddy",
     primary_readonly_enforced: bool = False,
     secondary_readonly_enforced: bool = True,
+    primary_supports_local_fs: bool = True,
+    secondary_supports_local_fs: bool = True,
+    primary_agent_config: dict[str, Any] | None = None,
+    secondary_agent_config: dict[str, Any] | None = None,
     primary_session_id: str | None = None,
     secondary_session_id: str | None = None,
     max_rounds: int = MAX_ROUNDS,
@@ -96,14 +100,27 @@ def init_state(
     if resolved_mode not in VALID_MODES:
         raise ValueError(f"Invalid mode: {resolved_mode!r}. Must be one of {VALID_MODES}")
 
-    use_repo_tools = workspace_review or (repo_dir is not None and profile in ("spec", "diff"))
-    default_tools = "Read,Grep,Glob" if use_repo_tools else defaults["readonly_tools"]
-    default_turns = 15 if workspace_review else (10 if (repo_dir is not None and profile == "spec") else defaults["max_turns"])
+    any_local_fs = primary_supports_local_fs or secondary_supports_local_fs
+    use_repo_tools = any_local_fs and (workspace_review or (repo_dir is not None and profile in ("spec", "diff")))
+    if not any_local_fs:
+        default_tools = ""
+        default_turns = 1
+    else:
+        default_tools = "Read,Grep,Glob" if use_repo_tools else defaults["readonly_tools"]
+        default_turns = 15 if workspace_review else (10 if (repo_dir is not None and profile == "spec") else defaults["max_turns"])
 
     resolved_tools = validate_readonly_tools(
         default_tools if readonly_tools is None else readonly_tools
     )
     resolved_max_turns = default_turns if max_turns is None else max_turns
+
+    def _norm_cfg(cfg: dict[str, Any] | None) -> dict[str, Any]:
+        base = {"base_url": None, "model": None, "api_key_env": None, "acp_cmd": None}
+        if cfg:
+            for k in base:
+                if k in cfg:
+                    base[k] = cfg[k]
+        return base
 
     return {
         "target_path": str(target_path),
@@ -129,6 +146,10 @@ def init_state(
             "primary_readonly_enforced": bool(primary_readonly_enforced),
             "secondary": secondary_agent,
             "secondary_readonly_enforced": bool(secondary_readonly_enforced),
+        },
+        "agent_configs": {
+            "primary": _norm_cfg(primary_agent_config),
+            "secondary": _norm_cfg(secondary_agent_config),
         },
         "sessions": {
             "primary_session_id": primary_session_id,

@@ -823,6 +823,606 @@ class TestReviewRunnerE2E(unittest.TestCase):
         self.assertIn("cd /home/dev/repo && codebuddy", cmd[4])
 
 
+class TestRouteAContracts(unittest.TestCase):
+    def test_openai_compat_guard_workspace_git_diff_bad_url_and_path_traversal(self):
+        import subprocess
+        import review_runner
+        import state as st_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            spec = repo / "spec.md"
+            spec.write_text("# Spec\n", encoding="utf-8")
+
+            def fake_git(cmd, **kwargs):
+                if "status" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=" M a.py\n", stderr="")
+                if "--stat" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=" a.py | 1 +\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="diff --git a/a.py b/a.py\n+1\n", stderr="")
+
+            # 1) workspace_review rejected
+            with self.assertRaises(ValueError):
+                review_runner.cmd_init(
+                    git_diff_args="--staged",
+                    repo_dir=repo,
+                    primary_agent="openai-compat",
+                    primary_model="chatgpt",
+                    workspace_review=True,
+                    git_runner=fake_git,
+                )
+            self.assertFalse((repo / ".reviews" / "review-state.json").exists())
+
+            # 2) bad scheme rejected
+            with self.assertRaises(ValueError):
+                review_runner.cmd_init(
+                    target_path=spec,
+                    primary_agent="openai-compat",
+                    primary_model="chatgpt",
+                    primary_base_url="file:///etc/passwd",
+                )
+
+            # 3) userinfo in base_url rejected
+            with self.assertRaises(ValueError):
+                review_runner.cmd_init(
+                    target_path=spec,
+                    primary_agent="openai-compat",
+                    primary_model="chatgpt",
+                    primary_base_url="https://user:sk-secret1234@host.example/v1",
+                )
+
+            # 4) path traversal session_id rejected
+            with self.assertRaises(ValueError):
+                review_runner.cmd_init(
+                    target_path=spec,
+                    primary_agent="openai-compat",
+                    primary_model="chatgpt",
+                    primary_session_id="../../../tmp/evil",
+                )
+
+            # 5) git-diff without --repo: dual openai-compat clears readonly_tools and injects no-local-fs notice
+            st_dual = review_runner.cmd_init(
+                git_diff_args="--staged",
+                repo_dir=repo,
+                primary_agent="openai-compat",
+                primary_model="chatgpt",
+                secondary_agent="openai-compat",
+                secondary_model="gemini",
+                git_runner=fake_git,
+            )
+            self.assertEqual(st_dual["options"]["readonly_tools"], "")
+
+            # 6) mixed mode: primary=openai-compat, secondary=codebuddy keeps readonly_tools for codebuddy
+            st_mix = review_runner.cmd_init(
+                git_diff_args="--staged",
+                repo_dir=repo,
+                primary_agent="openai-compat",
+                primary_model="chatgpt",
+                secondary_agent="codebuddy",
+                force=True,
+                fresh_sessions=True,
+                git_runner=fake_git,
+            )
+            self.assertEqual(st_mix["options"]["readonly_tools"], "Read,Grep,Glob")
+
+    def test_init_requires_model_for_openai_and_safe_cmd_for_acp_and_legacy_state_compat(self):
+        import review_runner
+        import state as st_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = Path(tmp) / "spec.md"
+            spec.write_text("# Spec\n", encoding="utf-8")
+
+            with self.assertRaises(ValueError):
+                review_runner.cmd_init(target_path=spec, primary_agent="openai-compat")
+
+            with self.assertRaises(ValueError):
+                review_runner.cmd_init(target_path=spec, secondary_agent="acp")
+
+            for bad_cmd in ("foo --api-key=sk-secret1234", "foo --api-key abc123", "foo --token mytok999"):
+                with self.assertRaises(ValueError):
+                    review_runner.cmd_init(
+                        target_path=spec,
+                        secondary_agent="acp",
+                        secondary_acp_cmd=bad_cmd,
+                    )
+
+            # Legacy review-state.json without agent_configs must not raise KeyError on load/run
+            st = review_runner.cmd_init(target_path=spec)
+            st_path = Path(st["reviews_dir"]) / "review-state.json"
+            legacy = st_mod.load_state(st_path)
+            legacy.pop("agent_configs", None)
+            st_mod.save_state(st_path, legacy)
+            # Re-init with --force on legacy state also works cleanly
+            st2 = review_runner.cmd_init(target_path=spec, force=True)
+            self.assertIn("agent_configs", st2)
+
+    def test_force_inherit_uses_composite_key_with_base_url(self):
+        import review_runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = Path(tmp) / "spec.md"
+            spec.write_text("# Spec\n", encoding="utf-8")
+            valid_sid = "http-0123456789ab"
+            review_runner.cmd_init(
+                target_path=spec,
+                primary_agent="openai-compat",
+                primary_base_url="http://127.0.0.1:4317/v1",
+                primary_model="chatgpt",
+                primary_session_id=valid_sid,
+            )
+
+            # Different model -> must NOT inherit
+            st_diff_model = review_runner.cmd_init(
+                target_path=spec,
+                primary_agent="openai-compat",
+                primary_base_url="http://127.0.0.1:4317/v1",
+                primary_model="gemini",
+                force=True,
+            )
+            self.assertIsNone(st_diff_model["sessions"]["primary_session_id"])
+
+            # Restore original and test different base_url -> must NOT inherit
+            review_runner.cmd_init(
+                target_path=spec,
+                primary_agent="openai-compat",
+                primary_base_url="http://127.0.0.1:4317/v1",
+                primary_model="chatgpt",
+                primary_session_id=valid_sid,
+                force=True,
+                fresh_sessions=True,
+            )
+            st_diff_url = review_runner.cmd_init(
+                target_path=spec,
+                primary_agent="openai-compat",
+                primary_base_url="http://127.0.0.1:11434/v1",
+                primary_model="chatgpt",
+                force=True,
+            )
+            self.assertIsNone(st_diff_url["sessions"]["primary_session_id"])
+
+            # Restore original and test exact same (base_url, model) -> MUST inherit
+            review_runner.cmd_init(
+                target_path=spec,
+                primary_agent="openai-compat",
+                primary_base_url="http://127.0.0.1:4317/v1",
+                primary_model="chatgpt",
+                primary_session_id=valid_sid,
+                force=True,
+                fresh_sessions=True,
+            )
+            st_same = review_runner.cmd_init(
+                target_path=spec,
+                primary_agent="openai-compat",
+                primary_base_url="http://127.0.0.1:4317/v1/",
+                primary_model="chatgpt",
+                force=True,
+            )
+            self.assertEqual(st_same["sessions"]["primary_session_id"], valid_sid)
+
+    def test_openai_compat_two_round_history_persistence_and_resume(self):
+        import io
+        import json
+        import re
+        import cli_adapters
+
+        seen_payloads = []
+
+        class FakeResp:
+            def __init__(self, body: dict):
+                self._data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+            def read(self):
+                return self._data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_opener(req, timeout=360):
+            payload = json.loads(req.data.decode("utf-8"))
+            seen_payloads.append(payload)
+            reply = make_verdict("CHANGES_REQUESTED" if len(seen_payloads) == 1 else "APPROVE")
+            return FakeResp({"choices": [{"message": {"content": json.dumps(reply, ensure_ascii=False)}}]})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            reviews_dir = Path(tmp) / "reviews"
+            opts = {
+                "reviews_dir": str(reviews_dir),
+                "timeout": 120,
+                "agent_config": {"base_url": "http://127.0.0.1:4317/v1", "model": "chatgpt", "api_key_env": None},
+                "http_opener": fake_opener,
+            }
+            sid1, v1 = cli_adapters.invoke_agent(
+                "openai-compat",
+                "round 1 prompt",
+                workdir=tmp,
+                session_id=None,
+                is_resume=False,
+                schema_json="{}",
+                require_audit=False,
+                options=opts,
+            )
+            self.assertRegex(sid1, r"^http-[0-9a-f]{12}$")
+            self.assertEqual(v1["verdict"], "CHANGES_REQUESTED")
+            sess_file = reviews_dir / "sessions" / f"{sid1}.json"
+            self.assertTrue(sess_file.exists())
+
+            sid2, v2 = cli_adapters.invoke_agent(
+                "openai-compat",
+                "round 2 prompt",
+                workdir=tmp,
+                session_id=sid1,
+                is_resume=True,
+                schema_json="{}",
+                require_audit=False,
+                options=opts,
+            )
+            self.assertEqual(sid2, sid1)
+            self.assertEqual(v2["verdict"], "APPROVE")
+            self.assertEqual(len(seen_payloads[1]["messages"]), 3)
+            self.assertEqual(seen_payloads[1]["messages"][0]["role"], "user")
+            self.assertEqual(seen_payloads[1]["messages"][1]["role"], "assistant")
+            self.assertEqual(seen_payloads[1]["messages"][2]["content"], "round 2 prompt")
+
+            # Deleting session file and resuming must raise SESSION_NOT_FOUND
+            sess_file.unlink()
+            with self.assertRaises(cli_adapters.CliAdapterError) as ctx:
+                cli_adapters.invoke_agent(
+                    "openai-compat",
+                    "round 3 prompt",
+                    workdir=tmp,
+                    session_id=sid1,
+                    is_resume=True,
+                    schema_json="{}",
+                    require_audit=False,
+                    options=opts,
+                )
+            self.assertEqual(ctx.exception.code, "SESSION_NOT_FOUND")
+
+    def test_openai_compat_error_mapping_and_no_secret_in_state(self):
+        import io
+        import os
+        import urllib.error
+        import cli_adapters
+        import review_runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = Path(tmp) / "spec.md"
+            spec.write_text("# Spec\n", encoding="utf-8")
+            os.environ["TEST_ROUTE_A_SECRET_KEY"] = "sk-live-super-secret-value-999"
+            try:
+                st = review_runner.cmd_init(
+                    target_path=spec,
+                    primary_agent="openai-compat",
+                    primary_model="chatgpt",
+                    primary_api_key_env="TEST_ROUTE_A_SECRET_KEY",
+                )
+                raw_state = (Path(st["reviews_dir"]) / "review-state.json").read_text(encoding="utf-8")
+                self.assertIn("TEST_ROUTE_A_SECRET_KEY", raw_state)
+                self.assertNotIn("sk-live-super-secret-value-999", raw_state)
+
+                base_opts = {
+                    "reviews_dir": st["reviews_dir"],
+                    "timeout": 30,
+                    "agent_config": st["agent_configs"]["primary"],
+                }
+
+                # 401 -> AUTH
+                def err_401(req, timeout=30):
+                    self.assertEqual(req.get_header("Authorization"), "Bearer sk-live-super-secret-value-999")
+                    raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b"bad key"))
+
+                with self.assertRaises(cli_adapters.CliAdapterError) as c401:
+                    cli_adapters.invoke_agent(
+                        "openai-compat", "hi", workdir=tmp, session_id=None, is_resume=False,
+                        schema_json="{}", require_audit=False, options={**base_opts, "http_opener": err_401},
+                    )
+                self.assertEqual(c401.exception.code, "AUTH")
+
+                # 429 -> RATE_LIMIT
+                def err_429(req, timeout=30):
+                    raise urllib.error.HTTPError(req.full_url, 429, "Too Many", {}, io.BytesIO(b"rate limited"))
+
+                with self.assertRaises(cli_adapters.CliAdapterError) as c429:
+                    cli_adapters.invoke_agent(
+                        "openai-compat", "hi", workdir=tmp, session_id=None, is_resume=False,
+                        schema_json="{}", require_audit=False, options={**base_opts, "http_opener": err_429},
+                    )
+                self.assertEqual(c429.exception.code, "RATE_LIMIT")
+
+                # URLError(TimeoutError) -> TIMEOUT and only 1 attempt on Round 1
+                attempts = {"n": 0}
+
+                def err_timeout(req, timeout=30):
+                    attempts["n"] += 1
+                    raise urllib.error.URLError(TimeoutError("timed out"))
+
+                with self.assertRaises(cli_adapters.CliAdapterError) as cto:
+                    cli_adapters.invoke_agent(
+                        "openai-compat", "hi", workdir=tmp, session_id=None, is_resume=False,
+                        schema_json="{}", require_audit=False, options={**base_opts, "http_opener": err_timeout},
+                    )
+                self.assertEqual(cto.exception.code, "TIMEOUT")
+                self.assertEqual(attempts["n"], 1)
+            finally:
+                os.environ.pop("TEST_ROUTE_A_SECRET_KEY", None)
+
+    def _make_fake_acp_popen_factory(
+        self,
+        *,
+        replay_updates: list[str] | None = None,
+        prompt_chunks: list[str] | None = None,
+        permission_requests: list[dict] | None = None,
+        stderr_spam_bytes: int = 0,
+        block_forever: bool = False,
+    ):
+        import json
+        import queue
+        import threading
+
+        trace = {"sent": [], "terminated": 0, "spawns": 0, "permission_replies": []}
+
+        class FakeStream:
+            def __init__(self, q: queue.Queue):
+                self._q = q
+
+            def readline(self):
+                item = self._q.get()
+                return "" if item is None else item
+
+            def close(self):
+                pass
+
+        class FakeStdin:
+            def __init__(self, on_write):
+                self._on_write = on_write
+
+            def write(self, data: str):
+                for line in data.splitlines():
+                    if line.strip():
+                        self._on_write(json.loads(line))
+                return len(data)
+
+            def flush(self):
+                pass
+
+            def close(self):
+                pass
+
+        class FakeProc:
+            def __init__(self):
+                self._out_q: queue.Queue = queue.Queue()
+                self._err_q: queue.Queue = queue.Queue()
+                self.stdout = FakeStream(self._out_q)
+                self.stderr = FakeStream(self._err_q)
+                self.stdin = FakeStdin(self._handle_msg)
+                self.returncode = 0
+                if stderr_spam_bytes > 0:
+                    def _spam():
+                        chunk = ("DIAG_LOG_LINE_" * 64) + "\n"
+                        written = 0
+                        while written < stderr_spam_bytes:
+                            self._err_q.put(chunk)
+                            written += len(chunk)
+                        self._err_q.put(None)
+                    threading.Thread(target=_spam, daemon=True).start()
+                else:
+                    self._err_q.put(None)
+
+            def _emit(self, obj: dict):
+                self._out_q.put(json.dumps(obj, ensure_ascii=False) + "\n")
+
+            def _handle_msg(self, msg: dict):
+                trace["sent"].append(msg)
+                method = msg.get("method")
+                req_id = msg.get("id")
+                if method == "initialize":
+                    self._emit({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1}})
+                elif method == "session/new":
+                    self._emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "acp-sid-001"}})
+                elif method == "session/load":
+                    for txt in (replay_updates or []):
+                        self._emit({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {"update": {"content": {"type": "text", "text": txt}}},
+                        })
+                    self._emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": msg["params"]["sessionId"]}})
+                elif method == "session/prompt":
+                    if block_forever:
+                        return
+                    for preq in (permission_requests or []):
+                        self._emit(preq)
+                    if not permission_requests:
+                        for ch in (prompt_chunks or [json.dumps(make_verdict("APPROVE"), ensure_ascii=False)]):
+                            self._emit({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {"update": {"content": {"type": "text", "text": ch}}},
+                            })
+                        self._emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+                elif req_id is not None and "result" in msg:
+                    # Permission reply from client
+                    trace["permission_replies"].append(msg)
+                    if len(trace["permission_replies"]) == len(permission_requests or []):
+                        for ch in (prompt_chunks or [json.dumps(make_verdict("APPROVE"), ensure_ascii=False)]):
+                            self._emit({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {"update": {"content": {"type": "text", "text": ch}}},
+                            })
+                        self._emit({"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}})
+
+            def terminate(self):
+                trace["terminated"] += 1
+                self._out_q.put(None)
+                self._err_q.put(None)
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                self._out_q.put(None)
+                self._err_q.put(None)
+
+        def factory(cmd, **kwargs):
+            trace["spawns"] += 1
+            return FakeProc()
+
+        return factory, trace
+
+    def test_acp_adapter_new_and_load_discards_replay_updates(self):
+        import json
+        import cli_adapters
+
+        v1 = json.dumps(make_verdict("CHANGES_REQUESTED"), ensure_ascii=False)
+        factory1, trace1 = self._make_fake_acp_popen_factory(prompt_chunks=[v1[:20], v1[20:]])
+        opts1 = {"agent_config": {"acp_cmd": "mock-acp --acp"}, "timeout": 10, "popen_factory": factory1}
+        sid1, res1 = cli_adapters.invoke_agent(
+            "acp", "r1", workdir="/tmp/w", session_id=None, is_resume=False,
+            schema_json="{}", require_audit=False, options=opts1,
+        )
+        self.assertEqual(sid1, "acp-sid-001")
+        self.assertEqual(res1["verdict"], "CHANGES_REQUESTED")
+        methods1 = [m.get("method") for m in trace1["sent"]]
+        self.assertEqual(methods1[:3], ["initialize", "session/new", "session/prompt"])
+
+        # Round 2: session/load replays old history updates -> MUST be discarded!
+        v2 = json.dumps(make_verdict("APPROVE"), ensure_ascii=False)
+        factory2, trace2 = self._make_fake_acp_popen_factory(
+            replay_updates=["OLD_REPLAY_GARBAGE_1", '{"verdict":"CHANGES_REQUESTED"}'],
+            prompt_chunks=[v2],
+        )
+        opts2 = {"agent_config": {"acp_cmd": "mock-acp --acp"}, "timeout": 10, "popen_factory": factory2}
+        sid2, res2 = cli_adapters.invoke_agent(
+            "acp", "r2", workdir="/tmp/w", session_id=sid1, is_resume=True,
+            schema_json="{}", require_audit=False, options=opts2,
+        )
+        self.assertEqual(sid2, sid1)
+        self.assertEqual(res2["verdict"], "APPROVE")
+        methods2 = [m.get("method") for m in trace2["sent"]]
+        self.assertEqual(methods2[:3], ["initialize", "session/load", "session/prompt"])
+
+    def test_acp_permission_interceptor_exact_contract(self):
+        import cli_adapters
+
+        perm_reqs = [
+            {
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": {"kind": "read", "title": "Read"},
+                    "options": [
+                        {"optionId": "opt-always", "kind": "allow_always"},
+                        {"optionId": "opt-once", "kind": "allow_once"},
+                    ],
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": {"kind": "read", "title": "Read"},
+                    "options": [{"optionId": "opt-always-only", "kind": "allow_always"}],
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": {"kind": "execute", "title": "Bash"},
+                    "options": [{"optionId": "opt-exec-once", "kind": "allow_once"}],
+                },
+            },
+        ]
+
+        # With readonly_tools="Read,Grep,Glob": #101 allowed (allow_once), #102 & #103 cancelled
+        f1, t1 = self._make_fake_acp_popen_factory(permission_requests=perm_reqs)
+        cli_adapters.invoke_agent(
+            "acp", "review", workdir="/tmp/w", session_id=None, is_resume=False,
+            schema_json="{}", require_audit=False,
+            options={"agent_config": {"acp_cmd": "mock --acp"}, "readonly_tools": "Read,Grep,Glob", "timeout": 10, "popen_factory": f1},
+        )
+        replies = {r["id"]: r["result"]["outcome"] for r in t1["permission_replies"]}
+        self.assertEqual(replies[101], {"outcome": "selected", "optionId": "opt-once"})
+        self.assertEqual(replies[102], {"outcome": "cancelled"})
+        self.assertEqual(replies[103], {"outcome": "cancelled"})
+
+        # With readonly_tools="": ALL 3 cancelled
+        f2, t2 = self._make_fake_acp_popen_factory(permission_requests=perm_reqs)
+        cli_adapters.invoke_agent(
+            "acp", "review", workdir="/tmp/w", session_id=None, is_resume=False,
+            schema_json="{}", require_audit=False,
+            options={"agent_config": {"acp_cmd": "mock --acp"}, "readonly_tools": "", "timeout": 10, "popen_factory": f2},
+        )
+        replies2 = {r["id"]: r["result"]["outcome"] for r in t2["permission_replies"]}
+        self.assertEqual(replies2[101], {"outcome": "cancelled"})
+        self.assertEqual(replies2[102], {"outcome": "cancelled"})
+        self.assertEqual(replies2[103], {"outcome": "cancelled"})
+
+    def test_acp_stderr_drain_no_deadlock_and_timeout_cleanup(self):
+        import cli_adapters
+
+        # 1) >80KB stderr spam must NOT deadlock or pollute reply_text
+        f_spam, _ = self._make_fake_acp_popen_factory(stderr_spam_bytes=90_000)
+        sid, res = cli_adapters.invoke_agent(
+            "acp", "review", workdir="/tmp/w", session_id=None, is_resume=False,
+            schema_json="{}", require_audit=False,
+            options={"agent_config": {"acp_cmd": "mock --acp"}, "timeout": 10, "popen_factory": f_spam},
+        )
+        self.assertEqual(sid, "acp-sid-001")
+        self.assertEqual(res["verdict"], "APPROVE")
+
+        # 2) Timeout sends session/cancel, terminates process, raises TIMEOUT, and spawns only once on Round 1
+        f_hang, t_hang = self._make_fake_acp_popen_factory(block_forever=True)
+        with self.assertRaises(cli_adapters.CliAdapterError) as ctx:
+            cli_adapters.invoke_agent(
+                "acp", "review", workdir="/tmp/w", session_id=None, is_resume=False,
+                schema_json="{}", require_audit=False,
+                options={"agent_config": {"acp_cmd": "mock --acp"}, "timeout": 1, "popen_factory": f_hang},
+            )
+        self.assertEqual(ctx.exception.code, "TIMEOUT")
+        self.assertEqual(t_hang["spawns"], 1)
+        self.assertGreaterEqual(t_hang["terminated"], 1)
+        self.assertTrue(any(m.get("method") == "session/cancel" for m in t_hang["sent"]))
+
+    def test_acp_readonly_enforcement_tier_and_notice(self):
+        import io
+        from contextlib import redirect_stderr
+        import cli_adapters
+        import review_runner
+
+        self.assertEqual(cli_adapters.get_adapter("acp").readonly_enforcement, "protocol")
+        self.assertFalse(cli_adapters.get_adapter("acp").supports_readonly_tools)
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = Path(tmp) / "spec.md"
+            spec.write_text("# Spec\n", encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stderr(buf):
+                st = review_runner.cmd_init(
+                    target_path=spec,
+                    primary_agent="acp",
+                    primary_acp_cmd="mock --acp",
+                )
+            self.assertFalse(st["agents"]["primary_readonly_enforced"])
+            self.assertIn("[notice]", buf.getvalue())
+
+    def test_acp_extract_update_skips_thought_chunks(self):
+        import cli_adapters
+
+        thought = {"update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thinking..."}}}
+        msg = {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "OK"}}}
+        self.assertEqual(cli_adapters.AcpAdapter._extract_update_text(thought), "")
+        self.assertEqual(cli_adapters.AcpAdapter._extract_update_text(msg), "OK")
+
+
 class TestSkillContract(unittest.TestCase):
     def test_skill_md_explicit_only_portable_and_no_personal_paths(self):
         skill_md = SKILL_ROOT / "SKILL.md"
