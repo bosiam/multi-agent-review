@@ -50,10 +50,10 @@ python3 scripts/review_runner.py init \
   --repo "<仓库目录>" \
   [--workspace-review]
 
-# 3) 接入 OpenAI 兼容端点（本地浏览器桥如 AI-Bridge / Ollama）或标准 ACP 代理
+# 3) 接入 OpenAI 兼容端点（本地加固浏览器桥如 AI-Bridge / Ollama）或标准 ACP 代理
 python3 scripts/review_runner.py init \
   --target "<待审文件路径>" \
-  --primary openai-compat --primary-base-url "http://127.0.0.1:4317/v1" --primary-model chatgpt \
+  --primary openai-compat --primary-base-url "http://127.0.0.1:4317/v1" --primary-model bridge-chatgpt --primary-api-key-env BRIDGE_API_KEY \
   --secondary acp --secondary-acp-cmd "codebuddy --acp"
 
 # 4) 同目录重开新 Review（--force 默认按 Agent 与后端配置自动继承旧会话；想清零重开加 --fresh-sessions）
@@ -93,7 +93,7 @@ python3 scripts/review_runner.py run-round \
 - **存量项目 Spec 核对真实代码**：对已有代码库写演进 Spec 时，务必传 `--repo <仓库目录>`，脚本会自动开启只读查阅工具（`Read,Grep,Glob`）并切入仓库根目录，让审稿方穿透核对真实代码契约，避免纸上谈兵。
 - **大型拆模块重构（> 60 KB Diff 或含大量新增模块）**：直接加 **`--workspace-review`** 启用目录引用模式——Prompt 只传递 1~2 KB 的变更清单（`git status` 含未跟踪新文件 + `git diff --stat` + `target.diff` 快照路径），由 Agent 在同一会话内自主按需查阅文件，无需人工拆批或 `git add -N`；若使用内联模式则建议控制在 30~40 KB 内并先对新文件执行 `git add -N`。
 - **同目录多次 Review 会话复用**：`init --force` 默认按 `(agent, 后端配置)` 复合键自动继承旧 `review-state.json` 的 `session_id`；当会话历史过长需要清零时，加 `--fresh-sessions` 即可。
-- **外部端点与 ACP 前置条件**：`openai-compat` 无本地文件系统访问能力，禁止与 `--workspace-review` 同用（内联 `git diff`/Spec 模式下自动降级为纯文本评审）；`acp` 适配器依赖目标 ACP Agent 未开启 auto-approve/YOLO 模式以使 `session/request_permission` 只读拦截生效，且由事后完整性校验兜底。
+- **外部端点与 ACP 前置条件**：`openai-compat` 无本地文件系统访问能力，禁止与 `--workspace-review` 同用（内联 `git diff`/Spec 模式下自动降级为纯文本评审），且连接本地浏览器桥时务必启用 `BRIDGE_API_KEY` 鉴权并关闭通配符 CORS（仅通过 `--*-api-key-env` 注入环境变量）；`acp` 适配器依赖目标 ACP Agent 未开启 auto-approve/YOLO 模式以使 `session/request_permission` 只读拦截生效，且由事后完整性校验兜底。
 
 ## 硬性红线
 - **严禁超过 `max_rounds`（默认 3 轮）**，严禁绕过 `pending_confirmation` 硬门禁。

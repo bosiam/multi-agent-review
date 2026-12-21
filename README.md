@@ -97,18 +97,23 @@ python3 scripts/review_runner.py init --target docs/spec.md --primary codebuddy 
 
 ### 5. 接入本地浏览器桥（`openai-compat`）与标准 ACP Agent（`acp`）
 ```bash
-# Primary 通过本地浏览器桥（如 AI-Bridge）调用已登录的 ChatGPT 网页版，Secondary 通过标准 ACP 调用 CodeBuddy
+# 零 OpenAI API Key：Primary 通过本地加固后的浏览器桥（如 AI-Bridge）调用已登录的 ChatGPT 网页版，
+# Secondary 通过标准 ACP 调用 CodeBuddy
+export BRIDGE_API_KEY="$(cat /path/to/AI-Bridge/.ai-bridge-api.token)"
+
 python3 scripts/review_runner.py init \
   --target docs/spec.md \
   --primary openai-compat \
   --primary-base-url http://127.0.0.1:4317/v1 \
-  --primary-model chatgpt \
+  --primary-model bridge-chatgpt \
+  --primary-api-key-env BRIDGE_API_KEY \
   --secondary acp \
   --secondary-acp-cmd "codebuddy --acp"
 
 python3 scripts/review_runner.py run-round --state docs/reviews/review-state.json
 ```
-> - `openai-compat` 通过本地 `reviews/sessions/<sid>.json` 自动维护多轮历史；如需 API Key，请传 `--primary-api-key-env <ENV_NAME>`（严禁明文密钥入盘）。
+> - `openai-compat` 通过本地 `reviews/sessions/<sid>.json` 自动维护多轮历史；密钥仅通过 `--primary-api-key-env <ENV_NAME>`（或 `--secondary-api-key-env`）从运行时环境变量读取，严禁明文写入状态文件或仓库。
+> - **本地浏览器桥安全提示**：启动本地桥接服务（如 `AI-Bridge`）时，务必启用 `BRIDGE_API_KEY` 鉴权并关闭 `Access-Control-Allow-Origin: *`，避免任意网页通过浏览器向 `127.0.0.1` 发起跨域调用。
 > - `acp` 通过标准 JSON-RPC 2.0 over stdio 对接任意 ACP v1 代理（如 `doubao acp serve`、`codebuddy --acp`、`codex-acp`、`claude-agent-acp`），并在 `session/request_permission` 中按 `readonly_tools` 动态放行/拒绝工具请求（前提：目标 ACP Agent 未开启 auto-approve）。
 
 ## 作为 Agent Skill 安装
